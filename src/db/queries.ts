@@ -1,361 +1,157 @@
-/**
- * Query layer — reads from the persistent DuckDB index.
- *
- * All commands go through here. The index is populated by the indexer.
- * Queries are fast because they hit columnar DuckDB tables, not raw JSONL.
- */
-
 import { query } from "./index.ts"
 import type { Session, Message, SearchHit, SessionStats, DailyActivity } from "../types.ts"
 
-/** Escape a string for safe interpolation into SQL single-quoted literals. */
-function esc(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/'/g, "''").replace(/\x00/g, "")
-}
-
-/** List sessions, most recent first. */
-export async function listSessions(opts?: {
+interface Filters {
   source?: string
   scopePaths?: string[]
   sinceMs?: number
   limit?: number
-}): Promise<Session[]> {
-  const limit = opts?.limit ?? 50
-  const conditions: string[] = ["message_count > 1"]
+  includeArchived?: boolean
+}
 
-  if (opts?.source) {
-    conditions.push(`source = '${esc(opts.source)}'`)
+type Row = {
+  id: string; source: Session["source"]; directory: string; branch: string | null
+  title: string; parent_id: string | null; started_at: number; last_at: number
+  message_count: number; source_path: string | null
+}
+
+function session(r: Row): Session {
+  return {
+    id: r.id, source: r.source, directory: r.directory, branch: r.branch,
+    title: r.title ?? "(no title)", parentId: r.parent_id,
+    startedAt: Number(r.started_at), lastAt: Number(r.last_at),
+    messageCount: Number(r.message_count), archived: r.source_path === null,
   }
-  if (opts?.scopePaths?.length) {
-    const conds = opts.scopePaths.map(p => `directory LIKE '${esc(p)}%'`).join(" OR ")
-    conditions.push(`(${conds})`)
+}
+
+function filter(opts: Filters, messages = false) {
+  const params: unknown[] = []
+  const conditions = ["s.message_count > 0"]
+  if (!opts.includeArchived) conditions.push("s.source_path IS NOT NULL")
+  if (opts.source) {
+    conditions.push("s.source = ?")
+    params.push(opts.source)
   }
-  if (opts?.sinceMs) {
-    conditions.push(`last_at >= ${opts.sinceMs}`)
+  if (opts.scopePaths?.length) {
+    const paths = opts.scopePaths.map(path => {
+      params.push(path, path.endsWith("/") ? path : path + "/")
+      return "s.directory = ? OR starts_with(s.directory, ?)"
+    })
+    conditions.push("(" + paths.join(" OR ") + ")")
   }
+  if (opts.sinceMs !== undefined) {
+    conditions.push(messages ? "m.timestamp_ms >= ?" : "s.last_at >= ?")
+    params.push(opts.sinceMs)
+  }
+  return { where: conditions.join(" AND "), params }
+}
 
-  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : ""
+export async function listSessions(opts: Filters = {}): Promise<Session[]> {
+  const { where, params } = filter(opts)
+  const rows = await query<Row>(`SELECT s.* FROM session s WHERE ${where}
+    ORDER BY s.last_at DESC, s.id LIMIT ?`, ...params, opts.limit ?? 50)
+  return rows.map(session)
+}
 
-  const rows = await query<{
-    id: string
-    source: string
-    directory: string
-    branch: string | null
-    title: string
-    parent_id: string | null
-    started_at: number
-    last_at: number
-    message_count: number
-  }>(`
-    SELECT id, source, directory, branch, title, parent_id, started_at, last_at, message_count
-    FROM session
-    ${where}
-    ORDER BY last_at DESC
-    LIMIT ${limit}
-  `)
+function snippet(content: string, keywords: string[]): string {
+  if (content.length <= 120) return content
+  const lower = content.toLowerCase()
+  const matches = keywords.map(k => lower.indexOf(k.toLowerCase())).filter(i => i >= 0)
+  const start = Math.max(0, Math.min(...matches, content.length) - 45)
+  return (start ? "…" : "") + content.slice(start, start + 300) + (content.length > start + 300 ? "…" : "")
+}
 
+export async function searchSessions(keywords: string[], opts: Filters & { role?: string } = {}): Promise<SearchHit[]> {
+  const { where, params } = filter(opts, true)
+  const match = keywords.map(() => "contains(lower(m.content), lower(?))").join(" OR ")
+  if (opts.role) params.push(opts.role)
+  const rows = await query<Row & { content: string; role: Message["role"]; timestamp_ms: number; position: number }>(
+    `WITH hits AS (
+       SELECT m.*, count(*) OVER (PARTITION BY m.session_id) AS total_hits
+       FROM message m JOIN session s ON m.session_id=s.id
+       WHERE ${where} ${opts.role ? "AND m.role=?" : ""} AND (${match})
+       QUALIFY row_number() OVER (PARTITION BY m.session_id ORDER BY m.timestamp_ms, m.position) = 1
+     )
+     SELECT s.*, h.content, h.role, h.timestamp_ms, h.position
+     FROM hits h JOIN session s ON h.session_id=s.id
+     ORDER BY h.total_hits DESC, s.last_at DESC, s.id LIMIT ?`,
+    ...params, ...keywords, opts.limit ?? 20)
   return rows.map(r => ({
-    id: r.id,
-    source: r.source as Session["source"],
-    directory: r.directory,
-    branch: r.branch,
-    title: r.title ?? "(no title)",
-    parentId: r.parent_id ?? null,
-    startedAt: Number(r.started_at),
-    lastAt: Number(r.last_at),
-    messageCount: Number(r.message_count),
+    session: session(r), snippet: snippet(r.content, keywords), position: Number(r.position),
+    role: r.role, timestamp: Number(r.timestamp_ms),
   }))
 }
 
-/** Search sessions by keyword (ILIKE on message content). */
-export async function searchSessions(
-  keywords: string[],
-  opts?: { source?: string; scopePaths?: string[]; sinceMs?: number; limit?: number },
-): Promise<SearchHit[]> {
-  const limit = opts?.limit ?? 20
-  const kwConds = keywords.map(w => `m.content ILIKE '%${esc(w)}%'`).join(" OR ")
-
-  const conditions: string[] = [`(${kwConds})`]
-  if (opts?.source) {
-    conditions.push(`s.source = '${esc(opts.source)}'`)
-  }
-  if (opts?.scopePaths?.length) {
-    const conds = opts.scopePaths.map(p => `s.directory LIKE '${esc(p)}%'`).join(" OR ")
-    conditions.push(`(${conds})`)
-  }
-  if (opts?.sinceMs) {
-    conditions.push(`s.last_at >= ${opts.sinceMs}`)
-  }
-
-  const where = conditions.join(" AND ")
-
-  const rows = await query<{
-    session_id: string
-    source: string
-    directory: string
-    branch: string | null
-    title: string
-    started_at: number
-    last_at: number
-    message_count: number
-    hit_content: string
-    hit_role: string
-    hit_ts: number
-    hit_position: number
-    total_hits: number
-  }>(`
-    WITH hits AS (
-      SELECT
-        m.session_id, m.content, m.role, m.timestamp_ms, m.position,
-        ROW_NUMBER() OVER (PARTITION BY m.session_id ORDER BY m.timestamp_ms) as rn,
-        COUNT(*) OVER (PARTITION BY m.session_id) as total_hits
-      FROM message m
-      JOIN session s ON m.session_id = s.id
-      WHERE ${where}
-    )
-    SELECT
-      s.id as session_id, s.source, s.directory, s.branch, s.title,
-      s.started_at, s.last_at, s.message_count,
-      h.content as hit_content, h.role as hit_role,
-      h.timestamp_ms as hit_ts, h.position as hit_position,
-      h.total_hits
-    FROM hits h
-    JOIN session s ON h.session_id = s.id
-    WHERE h.rn = 1
-    ORDER BY h.total_hits DESC, s.last_at DESC
-    LIMIT ${limit}
-  `)
-
-  return rows.map(r => ({
-    session: {
-      id: r.session_id,
-      source: r.source as Session["source"],
-      directory: r.directory,
-      branch: r.branch,
-      title: r.title ?? "(no title)",
-      parentId: null,
-      startedAt: Number(r.started_at),
-      lastAt: Number(r.last_at),
-      messageCount: Number(r.message_count),
-    },
-    snippet: (r.hit_content ?? "").slice(0, 300),
-    position: Number(r.hit_position),
-    role: (r.hit_role ?? "user") as "user" | "assistant",
-    timestamp: Number(r.hit_ts),
-  }))
+export async function resolveSession(prefix: string): Promise<Session | null> {
+  const rows = await query<Row>(`SELECT * FROM session WHERE starts_with(id, ?)
+    ORDER BY (id = ?) DESC LIMIT 2`, prefix, prefix)
+  if (!rows.length) return null
+  if (rows.length > 1 && rows[0].id !== prefix) throw new Error("Ambiguous session ID. Use a longer prefix.")
+  return session(rows[0])
 }
 
-/** Read messages from a session (by ID or prefix). */
 export async function readMessages(
-  sessionPrefix: string,
-  opts?: { from?: number; to?: number; around?: number; radius?: number; role?: string },
+  prefix: string,
+  opts: { from?: number; to?: number; around?: number; radius?: number; role?: string } = {},
 ): Promise<Message[]> {
-  let from = opts?.from
-  let to = opts?.to
-
-  if (opts?.around !== undefined) {
-    const radius = opts?.radius ?? 3
+  const s = await resolveSession(prefix)
+  if (!s) throw new Error("Session not found: " + prefix)
+  let { from, to } = opts
+  if (opts.around !== undefined) {
+    const radius = opts.radius ?? 3
     from = Math.max(0, opts.around - radius)
     to = opts.around + radius + 1
   }
-
-  const conditions = [`session_id LIKE '${esc(sessionPrefix)}%'`]
-  if (from !== undefined) conditions.push(`position >= ${from}`)
-  if (to !== undefined) conditions.push(`position < ${to}`)
-  if (opts?.role === "user" || opts?.role === "assistant") {
-    conditions.push(`role = '${opts.role}'`)
-  }
-
-  const rows = await query<{
-    session_id: string
-    role: string
-    content: string
-    timestamp_ms: number
-    position: number
-  }>(`
-    SELECT session_id, role, content, timestamp_ms, position
-    FROM message
-    WHERE ${conditions.join(" AND ")}
-    ORDER BY position ASC
-  `)
-
+  const conditions = ["session_id = ?"]
+  const params: unknown[] = [s.id]
+  if (from !== undefined) { conditions.push("position >= ?"); params.push(from) }
+  if (to !== undefined) { conditions.push("position < ?"); params.push(to) }
+  if (opts.role) { conditions.push("role = ?"); params.push(opts.role) }
+  const rows = await query<{role: Message["role"]; content: string; timestamp_ms: number; position: number}>(
+    `SELECT role, content, timestamp_ms, position FROM message
+     WHERE ${conditions.join(" AND ")} ORDER BY position`, ...params)
   return rows.map(r => ({
-    sessionId: r.session_id,
-    role: r.role as "user" | "assistant",
-    content: r.content,
-    timestamp: Number(r.timestamp_ms),
-    position: Number(r.position),
+    sessionId: s.id, role: r.role, content: r.content,
+    timestamp: Number(r.timestamp_ms), position: Number(r.position),
   }))
 }
 
-/** Quick preview: first N + last N messages. */
-export async function skimSession(
-  sessionPrefix: string,
-  head = 3,
-  tail = 3,
-  role?: string,
-): Promise<{ head: Message[]; tail: Message[]; skipped: number; total: number }> {
-  const all = await readMessages(sessionPrefix, { role })
+export async function skimSession(prefix: string, head = 3, tail = 3, role?: string) {
+  const all = await readMessages(prefix, { role })
+  if (all.length <= head + tail) return { head: all, tail: [], skipped: 0, total: all.length }
+  return { head: all.slice(0, head), tail: tail ? all.slice(-tail) : [],
+    skipped: all.length - head - tail, total: all.length }
+}
 
-  if (all.length <= head + tail) {
-    return { head: all, tail: [], skipped: 0, total: all.length }
-  }
-
+export async function getStats(scopePaths?: string[], source?: string, sinceMs?: number, includeArchived = false):
+Promise<{ models: SessionStats[]; daily: DailyActivity[] }> {
+  const { where, params } = filter({ scopePaths, source, sinceMs, includeArchived }, true)
+  const models = await query<{model: string; turns: number; output_tokens: number; cache_read: number; cache_write: number}>(
+    `SELECT m.model, count(*) AS turns, sum(m.output_tokens) AS output_tokens,
+      sum(m.cache_read) AS cache_read, sum(m.cache_write) AS cache_write
+     FROM message m JOIN session s ON m.session_id=s.id
+     WHERE m.model IS NOT NULL AND m.role='assistant' AND ${where}
+     GROUP BY m.model ORDER BY turns DESC`, ...params)
+  const daily = await query<{day: string; sessions: number; user_msgs: number; asst_turns: number}>(
+    `SELECT strftime(to_timestamp(m.timestamp_ms / 1000), '%Y-%m-%d') AS day,
+       count(DISTINCT m.session_id) AS sessions,
+       count(*) FILTER (WHERE m.role='user') AS user_msgs,
+       count(*) FILTER (WHERE m.role='assistant') AS asst_turns
+     FROM message m JOIN session s ON m.session_id=s.id WHERE ${where}
+     GROUP BY day ORDER BY day`, ...params)
   return {
-    head: all.slice(0, head),
-    tail: all.slice(-tail),
-    skipped: all.length - head - tail,
-    total: all.length,
+    models: models.map(m => ({ model: m.model, turns: Number(m.turns), outputTokens: Number(m.output_tokens),
+      cacheRead: Number(m.cache_read), cacheWrite: Number(m.cache_write) })),
+    daily: daily.map(d => ({ day: d.day, sessions: Number(d.sessions), userMsgs: Number(d.user_msgs),
+      assistantTurns: Number(d.asst_turns) })),
   }
 }
 
-/** Model usage stats (from indexed message data). */
-export async function getStats(scopePaths?: string[]): Promise<{
-  models: SessionStats[]
-  daily: DailyActivity[]
-}> {
-  let scopeWhere = ""
-  if (scopePaths?.length) {
-    const conds = scopePaths.map(p => `s.directory LIKE '${esc(p)}%'`).join(" OR ")
-    scopeWhere = `AND (${conds})`
-  }
-
-  const models = await query<{
-    model: string
-    turns: number
-    output_tokens: number
-    cache_read: number
-    cache_write: number
-  }>(`
-    SELECT
-      m.model,
-      count(*) as turns,
-      COALESCE(sum(m.output_tokens), 0) as output_tokens,
-      COALESCE(sum(m.cache_read), 0) as cache_read,
-      COALESCE(sum(m.cache_write), 0) as cache_write
-    FROM message m
-    JOIN session s ON m.session_id = s.id
-    WHERE m.model IS NOT NULL
-      AND m.role = 'assistant'
-      ${scopeWhere}
-    GROUP BY m.model
-    ORDER BY count(*) DESC
-  `)
-
-  const daily = await query<{
-    day: string
-    sessions: number
-    user_msgs: number
-    asst_turns: number
-  }>(`
-    SELECT
-      strftime(to_timestamp(m.timestamp_ms / 1000), '%Y-%m-%d') as day,
-      count(DISTINCT m.session_id) as sessions,
-      count(*) FILTER (WHERE m.role = 'user') as user_msgs,
-      count(*) FILTER (WHERE m.role = 'assistant') as asst_turns
-    FROM message m
-    JOIN session s ON m.session_id = s.id
-    WHERE 1=1 ${scopeWhere}
-    GROUP BY day
-    ORDER BY day
-  `)
-
-  return {
-    models: models.map(m => ({
-      model: m.model,
-      turns: Number(m.turns),
-      outputTokens: Number(m.output_tokens),
-      cacheRead: Number(m.cache_read),
-      cacheWrite: Number(m.cache_write),
-    })),
-    daily: daily.map(d => ({
-      day: d.day,
-      sessions: Number(d.sessions),
-      userMsgs: Number(d.user_msgs),
-      assistantTurns: Number(d.asst_turns),
-    })),
-  }
-}
-
-/** Resolve a session by ID or prefix. Returns null if not found or ambiguous. */
-export async function resolveSession(prefix: string): Promise<Session | null> {
-  const rows = await query<{
-    id: string
-    source: string
-    directory: string
-    branch: string | null
-    title: string
-    parent_id: string | null
-    started_at: number
-    last_at: number
-    message_count: number
-  }>(`
-    SELECT id, source, directory, branch, title, parent_id, started_at, last_at, message_count
-    FROM session
-    WHERE id LIKE '${esc(prefix)}%'
-    LIMIT 2
-  `)
-
-  if (rows.length !== 1) return null
-
-  const r = rows[0]
-  return {
-    id: r.id,
-    source: r.source as Session["source"],
-    directory: r.directory,
-    branch: r.branch,
-    title: r.title ?? "(no title)",
-    parentId: r.parent_id ?? null,
-    startedAt: Number(r.started_at),
-    lastAt: Number(r.last_at),
-    messageCount: Number(r.message_count),
-  }
-}
-
-/** Find sessions that mention a file path. */
-export async function searchByFile(
-  filePath: string,
-  opts?: { source?: string; scopePaths?: string[]; sinceMs?: number; limit?: number },
-): Promise<Session[]> {
-  const limit = opts?.limit ?? 20
-  const conditions = [`m.content ILIKE '%${esc(filePath)}%'`]
-
-  if (opts?.source) conditions.push(`s.source = '${esc(opts.source)}'`)
-  if (opts?.scopePaths?.length) {
-    const conds = opts.scopePaths.map(p => `s.directory LIKE '${esc(p)}%'`).join(" OR ")
-    conditions.push(`(${conds})`)
-  }
-  if (opts?.sinceMs) conditions.push(`s.last_at >= ${opts.sinceMs}`)
-
-  const rows = await query<{
-    id: string
-    source: string
-    directory: string
-    branch: string | null
-    title: string
-    parent_id: string | null
-    started_at: number
-    last_at: number
-    message_count: number
-  }>(`
-    SELECT DISTINCT s.id, s.source, s.directory, s.branch, s.title, s.parent_id,
-           s.started_at, s.last_at, s.message_count
-    FROM session s
-    JOIN message m ON m.session_id = s.id
-    WHERE ${conditions.join(" AND ")}
-    ORDER BY s.last_at DESC
-    LIMIT ${limit}
-  `)
-
-  return rows.map(r => ({
-    id: r.id,
-    source: r.source as Session["source"],
-    directory: r.directory,
-    branch: r.branch,
-    title: r.title ?? "(no title)",
-    parentId: r.parent_id ?? null,
-    startedAt: Number(r.started_at),
-    lastAt: Number(r.last_at),
-    messageCount: Number(r.message_count),
-  }))
+export async function searchByFile(filePath: string, opts: Filters = {}): Promise<Session[]> {
+  const { where, params } = filter(opts, true)
+  const rows = await query<Row>(
+    `SELECT DISTINCT s.* FROM session s JOIN message m ON m.session_id=s.id
+     WHERE ${where} AND contains(lower(m.content), lower(?))
+     ORDER BY s.last_at DESC, s.id LIMIT ?`, ...params, filePath, opts.limit ?? 20)
+  return rows.map(session)
 }

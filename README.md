@@ -1,88 +1,101 @@
 # reconvo
 
-Human- and agent-friendly CLI to search [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [OpenCode](https://github.com/anomalyco/opencode) sessions. Get more out of your context windows.
+Search local Claude Code, Codex and OpenCode conversations from the terminal.
 
-```
-~/.claude/projects/*/*.jsonl ──┐
-                               ├─→ index.duckdb ─→ search, browse, read
-~/.local/share/opencode/*.db ──┘
+```text
+Claude Code   ~/.claude/projects/*/*.jsonl          ┐
+Codex         ~/.codex/{sessions,archived_sessions} ├─→ DuckDB ─→ search, browse, read
+OpenCode      ~/.local/share/opencode/opencode.db   ┘
 ```
 
 ## Install
 
 ```bash
-npx reconvo            # run without installing
-npm install -g reconvo # or install globally
+npm install -g reconvo
 ```
 
-From source:
+Upgrading from 0.5.0 or earlier? [Back up your index](#history-and-recovery) before the first query. Version 0.6.0 migrates it automatically.
+
+### From source
 
 ```bash
-git clone https://github.com/awhitty/reconvo.git && cd reconvo
-bun install && bun run build
+git clone https://github.com/awhitty/reconvo.git
+cd reconvo
+bun install
+bun run build
 bun link
 ```
+
+The built CLI runs on Node. Use Node with native Zstandard support or install
+`zstd` on PATH to read compressed Codex transcripts. OpenCode uses DuckDB's
+SQLite extension, which may download on first use.
 
 ## Usage
 
 ```bash
-reconvo                          # browse TUI (default)
-reconvo search "auth middleware" # keyword search
-reconvo sessions                 # list recent, scoped to current project
-reconvo sessions --all           # across all projects
-reconvo files src/db/index.ts    # sessions that touched a file
-reconvo skim 510c7782            # head + tail preview
-reconvo read 510c7782            # full transcript
-reconvo stats                    # model usage, daily activity
+reconvo                                  # interactive browser
+reconvo sessions --since 1w              # recent sessions in this Git repo
+reconvo search "auth middleware" --all   # literal phrase across projects and archives
+reconvo search auth --source codex --role user --json
+reconvo files src/db/index.ts --json     # mentions in conversation text
+reconvo skim 510c7782                    # first and last messages
+reconvo read 510c7782 --around 12        # context for a search hit
+reconvo stats --source claude --json
+reconvo pick                             # select a session, emit JSON
+reconvo resume 510c7782                  # open in the original tool and directory
+reconvo index --verbose                  # check and refresh sources explicitly
 ```
 
-Results scope to the current git repo. `--all` for everything. `--json` for structured output.
+Within a Git repo, scope includes its worktrees and their subdirectories.
+Outside Git, searches span available projects. `--all` includes history whose
+original files are gone. Use a full ID or unique prefix for read, skim and resume.
 
-## Browse TUI
+Search is case-insensitive. Separate query arguments match **any** term.
+Each hit includes a zero-based position for `read --around`. The browser
+uses `j/k` to navigate, `tab` to change views, `/` to filter, `a` to
+toggle project scope, `enter` to resume, `c` to copy the ID and `q` to quit.
 
-Three views, cycle with `tab`: **recent** | **tree** (by project) | **lineage** (fork nesting).
+| Flag | Applies to |
+|------|------------|
+| `--source claude\|codex\|opencode` | sessions, search, files, stats, browse, pick |
+| `--since 2h\|3d\|1w\|today\|yesterday\|2026-03-10` | sessions by last activity, search/files/stats by message time, browse and pick |
+| `--role user\|assistant` | search, read, skim |
+| `--limit N` | sessions, search, files, browse, pick |
+| `--from N --to M` | read positions from N up to but excluding M |
+| `--around N --radius R` | read a window around N, default radius 3 |
+| `--head N --tail M` | skim |
+| `--json` | index, sessions, search, files, read, skim, stats |
 
-`j`/`k` navigate, `/` filter, `enter`/`c` copy session ID, `q` quit.
+## History and recovery
 
-## Agent use
+**Keep a backup of `~/.local/share/reconvo/index.duckdb` and its adjacent
+`.wal` file if present.** With all reconvo processes stopped, copy them
+together into a private directory before upgrading. The index contains
+conversation text and may hold the only surviving copies of old messages.
+A source file that disappears leaves its sessions marked `[archive]`
+(`archived: true` in JSON). They remain readable by ID and discoverable
+with `--all`. Original tools may no longer be able to resume them.
+Codex's own archived rollout files are still source files.
 
-Agents can call reconvo to recall past sessions:
+Queries check all source fingerprints, including the OpenCode SQLite WAL.
+`index --force` reparses all available files and preserves index-only sessions.
+A failed refresh reports the file and retries on the next query. An explicit
+`index` exits nonzero on errors. Use `--verbose` for individual filenames.
 
-```bash
-reconvo search "auth rewrite" --json
-reconvo files src/middleware.ts --json
-reconvo skim abc123 --json
-```
+The index covers text turns, excluding tool payloads, reasoning and setup
+messages. Stats count indexed messages. Token counts cover only usage reported
+on those messages. Codex turn-level token totals are unavailable here.
 
-## How it works
-
-Persistent [DuckDB](https://duckdb.org) index, built incrementally (mtime-based). Auto-updates on first query. ~100ms searches.
-
-Index: `~/.local/share/reconvo/index.duckdb` — delete to rebuild. Note: the index contains full conversation text from your sessions. Treat it like you would your shell history.
-
-## Flags
-
-| Flag | Description |
-|------|-------------|
-| `--all` | Search all projects |
-| `--source claude\|opencode` | Filter by tool |
-| `--since <expr>` | Time filter: `2h`, `3d`, `1w`, `today`, `yesterday`, `2026-03-10` |
-| `--role user\|assistant` | Filter messages by role (read/skim) |
-| `--json` | Structured output |
-| `--from N`, `--to M` | Slice transcript by position |
-| `--around N --radius R` | Window around a message |
-| `--force` | Full re-index |
+Set `RECONVO_INDEX`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `OPENCODE_DB`
+to override the index file and source locations. Use a separate index for
+each independent set of sources.
 
 ## Development
 
 ```bash
-bun test           # tests against fixture data
-bun run src/cli.ts # run
-tsc --noEmit       # typecheck
+bun run test        # includes the bundled Node CLI against temporary data
+bun run typecheck
+bun run build
 ```
-
-Requires [Bun](https://bun.sh) >= 1.0 and at least one of Claude Code or OpenCode installed.
-
-## License
 
 [MIT](LICENSE)

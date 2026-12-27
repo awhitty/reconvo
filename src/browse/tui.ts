@@ -7,14 +7,15 @@
  * Keys:
  *   j/down  move down         k/up  move up
  *   l/right expand/preview    h/left collapse
- *   enter   open session in original tool (claude/opencode)
+ *   enter   open session in original tool (claude/codex/opencode)
  *   c       copy session ID   tab   toggle tree/recent view
  *   /       search filter     q/esc quit
  */
 
-import { spawnSync } from "node:child_process"
+import { sessionTag, type Session } from "../types.ts"
+import { close } from "../db/index.ts"
 import { readMessages } from "../db/queries.ts"
-import type { ProjectNode, SessionNode, TreeRow } from "./tree.ts"
+import type { ProjectNode, SessionNode, TreeRow, TreeFilters } from "./tree.ts"
 import { loadTree } from "./tree.ts"
 import { ansi, CSI, TREE, write } from "../util/ansi.ts"
 import { ago, cleanMarkup, clockTime, truncate, visibleLength } from "../util/fmt.ts"
@@ -42,6 +43,7 @@ interface TuiState {
   statusMessage: string | null
   scopePaths: string[] | undefined
   originalScopePaths: string[] | undefined
+  filters: TreeFilters
 }
 
 function renderTree(state: TuiState): void {
@@ -82,8 +84,8 @@ function renderTree(state: TuiState): void {
       const s = (row.node as SessionNode).session
       const ageStr = ago(s.lastAt).padStart(4)
       const projName = state.sessionProject.get(s.id) ?? ""
-      const srcTag = s.source === "opencode" ? `${ansi.dim}oc${ansi.reset} ` : ""
-      const contentWidth = treeWidth - 5 - (s.source === "opencode" ? 3 : 0)
+      const srcTag = sessionTag(s)
+      const contentWidth = treeWidth - 5 - srcTag.length
 
       const projMax = Math.min(projName.length, Math.max(8, contentWidth - s.title.length - 1))
       const projStr = projName.length > projMax ? projName.slice(0, projMax - 1) + "…" : projName
@@ -113,7 +115,7 @@ function renderTree(state: TuiState): void {
       const treePipe = isLastProj ? " " : TREE.pipe
       const branch = row.isLast ? TREE.corner : TREE.tee
       const ageStr = ago(s.lastAt)
-      const srcTag = s.source === "opencode" ? "oc " : ""
+      const srcTag = sessionTag(s)
 
       // Indent forked children in lineage mode
       const forkIndent = sn.depth > 0 ? "  ".repeat(sn.depth) : ""
@@ -199,7 +201,7 @@ async function updatePreview(state: TuiState): Promise<void> {
     `${ansi.bold}${s.title}${ansi.reset}`,
     "",
     `${lbl("id")}${s.id}`,
-    `${lbl("source")}${s.source}`,
+    `${lbl("source")}${s.source}${s.archived ? " (index only)" : ""}`,
     `${lbl("dir")}${s.directory}`,
     ...(s.branch ? [`${lbl("branch")}${s.branch}`] : []),
     `${lbl("messages")}${s.messageCount}`,
@@ -211,7 +213,7 @@ async function updatePreview(state: TuiState): Promise<void> {
 
   // Load messages for preview
   try {
-    const messages = await readMessages(s.id)
+    const messages = await readMessages(s.id).finally(close)
     const HEAD = 2
     const TAIL = 5
 
@@ -482,7 +484,7 @@ function handleKey(key: Buffer, state: TuiState): "quit" | "open" | "copy" | "to
 }
 
 async function reloadTree(state: TuiState): Promise<void> {
-  const { projects, lineageRows, filesystemRows, flatRows } = await loadTree(state.scopePaths)
+  const { projects, lineageRows, filesystemRows, flatRows } = await loadTree({ ...state.filters, scopePaths: state.scopePaths, includeArchived: !state.scopePaths })
 
   const sessionProject = new Map<string, string>()
   for (const proj of projects) {
@@ -512,8 +514,9 @@ async function reloadTree(state: TuiState): Promise<void> {
   if (state.viewMode !== "recent") rebuildVisibleRows(state)
 }
 
-export async function browse(scopePaths?: string[]): Promise<void> {
-  const { projects, lineageRows, filesystemRows, flatRows } = await loadTree(scopePaths)
+export async function browse(filters: TreeFilters): Promise<Session | void> {
+  const scopePaths = filters?.scopePaths
+  const { projects, lineageRows, filesystemRows, flatRows } = await loadTree(filters)
 
   if (lineageRows.length === 0 && !scopePaths) {
     console.log("No sessions found.")
@@ -548,6 +551,7 @@ export async function browse(scopePaths?: string[]): Promise<void> {
     statusMessage: null,
     scopePaths,
     originalScopePaths: scopePaths,
+    filters,
   }
 
   await updatePreview(state)
@@ -567,88 +571,79 @@ export async function browse(scopePaths?: string[]): Promise<void> {
     process.stdin.setRawMode(false)
   }
 
-  process.stdout.on("resize", () => {
+  const onResize = () => {
     const [w, h] = process.stdout.getWindowSize?.() ?? [80, 24]
     state.termWidth = w
     state.termHeight = h
     write(ansi.clear)
     renderTree(state)
-  })
+  }
+  process.stdout.on("resize", onResize)
 
   renderTree(state)
 
-  for await (const chunk of process.stdin) {
-    const action = handleKey(chunk as Buffer, state)
+  let statusTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    for await (const chunk of process.stdin) {
+      const action = handleKey(chunk as Buffer, state)
 
-    if (action === "quit") {
-      cleanup()
-      return
-    }
+      if (action === "quit") return
 
-    if (action === "toggle-scope") {
-      const wasScoped = !!state.scopePaths
-      state.scopePaths = state.scopePaths ? undefined : state.originalScopePaths
-      write(ansi.clear)
-      await reloadTree(state)
+      if (action === "toggle-scope") {
+        const wasScoped = !!state.scopePaths
+        state.scopePaths = state.scopePaths ? undefined : state.originalScopePaths
+        write(ansi.clear)
+        await reloadTree(state)
 
-      // When expanding to all projects, collapse non-focused ones
-      if (wasScoped && state.originalScopePaths) {
-        for (const row of state.lineageRows) {
-          if (row.node.kind === "project") {
-            const proj = row.node as ProjectNode
-            const isFocused = state.originalScopePaths.some(p => proj.directory.startsWith(p))
-            if (!isFocused) {
-              state.collapsed.add(row.projectIdx)
+        // When expanding to all projects, collapse non-focused ones
+        if (wasScoped && state.originalScopePaths) {
+          for (const row of state.lineageRows) {
+            if (row.node.kind === "project") {
+              const proj = row.node as ProjectNode
+              const isFocused = state.originalScopePaths.some(p => proj.directory === p || proj.directory.startsWith(p + "/"))
+              if (!isFocused) {
+                state.collapsed.add(row.projectIdx)
+              }
             }
           }
+          rebuildVisibleRows(state)
         }
-        rebuildVisibleRows(state)
+
+        await updatePreview(state)
+        renderTree(state)
+        continue
+      }
+
+      if (action === "open") {
+        const row = state.rows[state.cursor]
+        if (row?.node.kind === "session") {
+          return row.node.session
+        }
+        continue
+      }
+
+      if (action === "copy") {
+        const row = state.rows[state.cursor]
+        if (row?.node.kind === "session") {
+          const sessionId = (row.node as SessionNode).session.id
+          const ok = await copyToClipboard(sessionId)
+          state.statusMessage = ok ? `copied: ${sessionId}` : "clipboard unavailable"
+          renderTree(state)
+          clearTimeout(statusTimer)
+          statusTimer = setTimeout(() => {
+            state.statusMessage = null
+            renderTree(state)
+          }, 2000)
+        }
+        continue
       }
 
       await updatePreview(state)
       renderTree(state)
-      continue
     }
-
-    if (action === "open") {
-      const row = state.rows[state.cursor]
-      if (row?.node.kind === "session") {
-        const session = (row.node as SessionNode).session
-        cleanup()
-        if (session.source === "opencode") {
-          spawnSync("opencode", ["--session", session.id], {
-            stdio: "inherit",
-            cwd: session.directory,
-          })
-        } else {
-          spawnSync("claude", ["--resume", session.id], {
-            stdio: "inherit",
-            cwd: session.directory,
-          })
-        }
-        return
-      }
-      continue
-    }
-
-    if (action === "copy") {
-      const row = state.rows[state.cursor]
-      if (row?.node.kind === "session") {
-        const sessionId = (row.node as SessionNode).session.id
-        const ok = await copyToClipboard(sessionId)
-        state.statusMessage = ok ? `copied: ${sessionId}` : "clipboard unavailable"
-        renderTree(state)
-        setTimeout(() => {
-          state.statusMessage = null
-          renderTree(state)
-        }, 2000)
-      }
-      continue
-    }
-
-    await updatePreview(state)
-    renderTree(state)
+  } finally {
+    clearTimeout(statusTimer)
+    process.stdout.off("resize", onResize)
+    cleanup()
   }
-
-  cleanup()
 }

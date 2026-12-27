@@ -1,177 +1,177 @@
 #!/usr/bin/env bun
-/**
- * reconvo — unified conversation search across Claude Code and OpenCode.
- */
+/** reconvo — unified conversation search across Claude Code, Codex and OpenCode. */
 
-import { runIndex, needsIndex } from "./db/indexer.ts"
-import { close, downgradeToReadOnly, getDbAsync, isReadOnly, getIndexPath } from "./db/index.ts"
+import { spawnSync } from "node:child_process"
+import { parseArgs } from "node:util"
+import { runIndex } from "./db/indexer.ts"
+import { close, getIndexPath } from "./db/index.ts"
 import * as Q from "./db/queries.ts"
 import { detect, scope } from "./context/git.ts"
 import { ansi } from "./util/ansi.ts"
 import { agoLong, col, truncatePlain, parseSince } from "./util/fmt.ts"
-import type { Source } from "./types.ts"
+import { sessionTag, type Session, type Source } from "./types.ts"
 
-const DIM = ansi.dim
-const BOLD = ansi.bold
-const RESET = ansi.reset
-const CYAN = ansi.cyan
+const { dim: DIM, bold: BOLD, reset: RESET, cyan: CYAN } = ansi
 
-/** User-facing error — printed cleanly without stack trace. */
 class UsageError extends Error {}
 
 function fail(msg: string): never {
   throw new UsageError(msg)
 }
 
-// ── Helpers ────────────────────────────────────────────────────
-
-async function getScope(allFlag: boolean): Promise<string[] | undefined> {
-  if (allFlag) return undefined
-  const ctx = await detect()
-  if (!ctx) return undefined
-  return scope(ctx)
+const bool = { type: "boolean" } as const
+const str = { type: "string" } as const
+const options = {
+  all: bool, json: bool, global: bool, force: bool, verbose: { ...bool, short: "v" },
+  source: str, since: str, role: str, limit: str, from: str, to: str,
+  around: str, radius: str, head: str, tail: str,
+}
+const scoped = ["all", "source", "since"]
+const list = [...scoped, "limit"]
+const allowed: Record<string, string[]> = {
+  index: ["force", "json"],
+  sessions: [...list, "json"],
+  search: [...list, "json", "role"],
+  files: [...list, "json"],
+  stats: [...scoped, "json"],
+  browse: list,
+  pick: [...list, "json"],
+  read: ["from", "to", "around", "radius", "role", "json"],
+  skim: ["head", "tail", "role", "json"],
+  resume: [],
+  skill: ["global"],
 }
 
-function parseSource(args: string[]): Source | undefined {
-  const idx = args.indexOf("--source")
-  if (idx === -1 || idx + 1 >= args.length) return undefined
-  const val = args[idx + 1]
-  if (val === "claude" || val === "claude-code") return "claude-code"
-  if (val === "opencode" || val === "oc") return "opencode"
-  return undefined
+function parseSource(value?: string): Source | undefined {
+  if (value === undefined) return
+  if (value === "claude" || value === "claude-code") return "claude-code"
+  if (value === "opencode" || value === "oc") return "opencode"
+  if (value === "codex") return "codex"
+  fail("Invalid --source. Expected claude, codex or opencode.")
 }
 
-function stripFlags(args: string[]): string[] {
-  const result: string[] = []
-  let skip = false
-  for (const arg of args) {
-    if (skip) { skip = false; continue }
-    if (arg === "--source" || arg === "--from" || arg === "--to" || arg === "--around" || arg === "--radius" || arg === "--head" || arg === "--tail" || arg === "--since" || arg === "--role") { skip = true; continue }
-    if (!arg.startsWith("--")) result.push(arg)
+function integer(name: string, value?: string, min = 0): number | undefined {
+  if (value === undefined) return
+  const n = Number(value)
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(n) || n < min) {
+    fail(`--${name} requires an integer >= ${min}`)
   }
-  return result
+  return n
 }
 
-function flagStr(args: string[], name: string): string | undefined {
-  const idx = args.indexOf(name)
-  if (idx === -1 || idx + 1 >= args.length) return undefined
-  return args[idx + 1]
-}
-
-function flagVal(args: string[], name: string): number | undefined {
-  const idx = args.indexOf(name)
-  if (idx === -1 || idx + 1 >= args.length) return undefined
-  const n = parseInt(args[idx + 1], 10)
-  return Number.isNaN(n) ? undefined : n
-}
-
-/** Auto-index if needed. Quick mtime check, then incremental. */
-async function ensureIndexed(verbose = false): Promise<void> {
-  // Attempt to open the DB — if another process holds the write lock,
-  // this silently falls back to read-only and we skip indexing.
-  //
-  // NOTE: this must use the static import above. A dynamic
-  // `await import("./db/index.ts")` here made bun's bundler emit a second
-  // copy of the db module with its own `_db` singleton, so every command
-  // opened index.duckdb read-write TWICE in the same process (DuckDB's
-  // fcntl lock cannot protect against a same-process double open) —
-  // recurring ART index corruption ("Node48::GetChild").
-  await getDbAsync()
-  if (isReadOnly()) return  // another instance is writing — just query
-
-  const needs = await needsIndex()
-  if (needs) {
-    if (verbose) process.stderr.write("Updating index...\n")
-    const stats = await runIndex({ verbose })
-    if (verbose || stats.filesIndexed > 0) {
-      process.stderr.write(
-        `Indexed ${stats.sessionsIndexed} sessions from ${stats.filesIndexed} files in ${(stats.elapsed / 1000).toFixed(1)}s\n`,
-      )
+// Reject invalid input before starting any index work.
+function parse(cmd: string, args: string[]) {
+  if (!Object.hasOwn(allowed, cmd)) fail(`Unknown command: ${cmd}\nRun 'reconvo help' for usage.`)
+  const { values, positionals, tokens } = parseArgs({ args, options, tokens: true, allowPositionals: true })
+  const seen = new Set<string>()
+  for (const token of tokens) {
+    if (token.kind !== "option") continue
+    const key = token.name
+    if (!allowed[cmd].includes(key) && !(key === "verbose" && cmd !== "skill")) {
+      fail(`--${key} is not supported by ${cmd}`)
     }
+    if (seen.has(key)) fail(`Duplicate flag: --${key}`)
+    seen.add(key)
   }
-  // Release the write lock so other instances can access the index
-  await downgradeToReadOnly()
-}
-
-// ── Commands ───────────────────────────────────────────────────
-
-async function cmdIndex(args: string[]): Promise<void> {
-  const force = args.includes("--force")
-  const verbose = args.includes("--verbose") || args.includes("-v")
-
-  const stats = await runIndex({ force, verbose })
-
-  console.log(
-    `Indexed ${stats.sessionsIndexed} sessions from ${stats.filesIndexed} files ` +
-    `(${stats.filesChecked} checked) in ${(stats.elapsed / 1000).toFixed(1)}s`,
-  )
-  console.log(`Index: ${getIndexPath()}`)
-}
-
-function getSince(args: string[]): number | undefined {
-  const raw = flagStr(args, "--since")
-  if (!raw) return undefined
-  const ms = parseSince(raw)
-  if (ms === undefined) {
-    fail(`Invalid --since value: ${raw}\nExamples: 2h, 3d, 1w, today, yesterday, 2026-03-10`)
+  const target = positionals[0]
+  if (cmd === "search") {
+    if (!target || positionals.some(word => !word)) fail("Usage: reconvo search <query> [options]")
+  } else if (["read", "skim", "resume", "files"].includes(cmd)) {
+    if (!target || positionals.length !== 1) {
+      fail(`Usage: reconvo ${cmd} <${cmd === "files" ? "path" : "session-id"}> [options]`)
+    }
+  } else if (positionals.length > (cmd === "skill" ? 1 : 0)) {
+    fail(`Unexpected argument for ${cmd}`)
   }
-  return ms
+  if (values.role !== undefined && !["user", "assistant"].includes(values.role)) {
+    fail("Invalid --role. Expected user or assistant.")
+  }
+  const sinceMs = values.since === undefined ? undefined : parseSince(values.since)
+  if (values.since !== undefined && !Number.isSafeInteger(sinceMs)) {
+    fail("Invalid --since. Examples: 2h, 3d, 1w, today, yesterday, 2026-03-10")
+  }
+  const from = integer("from", values.from)
+  const to = integer("to", values.to)
+  const around = integer("around", values.around)
+  const radius = integer("radius", values.radius)
+  if (from !== undefined && to !== undefined && from > to) fail("--to must be >= --from")
+  if (around === undefined && radius !== undefined) fail("--radius requires --around")
+  if (around !== undefined && (from !== undefined || to !== undefined)) fail("--around conflicts with --from and --to")
+  return {
+    ...values, positionals, target, source: parseSource(values.source), sinceMs,
+    limit: integer("limit", values.limit, 1), from, to, around, radius,
+    head: integer("head", values.head), tail: integer("tail", values.tail),
+  }
 }
 
-async function cmdSessions(args: string[]): Promise<void> {
-  const jsonOut = args.includes("--json")
-  const allFlag = args.includes("--all")
-  const source = parseSource(args)
-  const sinceMs = getSince(args)
-  const scopePaths = await getScope(allFlag)
+type Args = ReturnType<typeof parse>
 
-  const results = await Q.listSessions({ source, scopePaths, sinceMs })
+async function filters(args: Args) {
+  const ctx = args.all ? null : await detect()
+  return {
+    source: args.source, sinceMs: args.sinceMs, scopePaths: ctx ? scope(ctx) : undefined,
+    limit: args.limit, includeArchived: !!args.all,
+  }
+}
 
-  if (jsonOut) {
+async function index(args: Args, auto: boolean): Promise<void> {
+  const stats = await runIndex({ force: args.force, verbose: args.verbose })
+  const summary = `Indexed ${stats.sessionsIndexed} sessions from ${stats.filesIndexed} files ` +
+    `(${stats.filesChecked} checked) in ${(stats.elapsed / 1000).toFixed(1)}s`
+  if (auto) {
+    if (args.verbose || stats.filesIndexed > 0) console.error(summary)
+  } else if (args.json) {
+    console.log(JSON.stringify({ ...stats, indexPath: getIndexPath() }))
+  } else {
+    console.log(summary)
+    console.log(`Index: ${getIndexPath()}`)
+  }
+  if (stats.errors.length) {
+    console.error(`reconvo: ${stats.errors.length} indexing error(s). Results may be incomplete.`)
+    for (const error of stats.errors.slice(0, args.verbose ? undefined : 3)) console.error(error)
+    if (!auto) process.exitCode = 1
+  }
+}
+
+function displayId(s: Session): string {
+  // Codex groups nearby sessions under the same time-derived prefix.
+  return s.source === "codex" ? s.id : s.id.slice(0, 8)
+}
+
+async function listSessions(args: Args, path?: string): Promise<void> {
+  const opts = await filters(args)
+  const results = path ? await Q.searchByFile(path, opts) : await Q.listSessions(opts)
+  if (args.json) {
     console.log(JSON.stringify(results, null, 2))
     return
   }
-
   if (results.length === 0) {
-    console.log("No sessions found.")
-    if (!allFlag) console.log(`${DIM}(try --all to search all projects)${RESET}`)
+    console.log(path ? `No sessions found for "${path}".` : "No sessions found.")
+    if (!args.all) console.log(`${DIM}(try --all to search all projects and archives)${RESET}`)
     return
   }
-
   for (const s of results) {
     const age = agoLong(s.lastAt)
     const dirName = s.directory.split("/").pop() ?? s.directory
-    const src = s.source === "opencode" ? `${DIM}oc${RESET} ` : ""
     const branch = s.branch ? `${DIM}${s.branch}${RESET} ` : ""
-
     console.log(
-      `${src}${col(dirName, 18)} ${branch}${col(s.title, 40)} ${DIM}${col(age, 8)} ${s.messageCount} msgs${RESET}  ${DIM}${s.id.slice(0, 8)}${RESET}`,
+      `${sessionTag(s)}${col(dirName, 18)} ${branch}${col(s.title, 40)} ${DIM}${col(age, 8)} ${s.messageCount} msgs  ${displayId(s)}${RESET}`,
     )
   }
 }
 
-async function cmdSearch(args: string[]): Promise<void> {
-  const jsonOut = args.includes("--json")
-  const allFlag = args.includes("--all")
-  const source = parseSource(args)
-  const keywords = stripFlags(args)
+async function cmdSearch(args: Args): Promise<void> {
+  const keywords = args.positionals
+  const results = await Q.searchSessions(keywords, { ...await filters(args), role: args.role })
 
-  if (keywords.length === 0) {
-    fail("Usage: reconvo search <query> [--all] [--source claude|opencode] [--json]")
-  }
-
-  const sinceMs = getSince(args)
-  const scopePaths = await getScope(allFlag)
-  const results = await Q.searchSessions(keywords, { source, scopePaths, sinceMs })
-
-  if (jsonOut) {
+  if (args.json) {
     console.log(JSON.stringify(results, null, 2))
     return
   }
 
   if (results.length === 0) {
     console.log(`No results for "${keywords.join(" ")}"`)
-    if (!allFlag) console.log(`${DIM}(try --all to search all projects)${RESET}`)
+    if (!args.all) console.log(`${DIM}(try --all to search all projects)${RESET}`)
     return
   }
 
@@ -179,39 +179,25 @@ async function cmdSearch(args: string[]): Promise<void> {
     const s = hit.session
     const dirName = s.directory.split("/").pop() ?? s.directory
     const age = agoLong(s.lastAt)
-    const src = s.source === "opencode" ? `${DIM}oc${RESET} ` : ""
+    const src = sessionTag(s)
     const roleColor = hit.role === "user" ? CYAN : DIM
 
-    console.log(`${src}${BOLD}${dirName}${RESET}  ${DIM}${age}  ${s.id.slice(0, 8)}${RESET}`)
+    console.log(`${src}${BOLD}${dirName}${RESET}  ${DIM}${age}  ${displayId(s)}  [${hit.position}]${RESET}`)
     console.log(`  ${roleColor}${hit.role}${RESET}: ${truncatePlain(hit.snippet.replace(/\s+/g, " "), 120)}`)
     console.log()
   }
 }
 
-async function cmdRead(args: string[]): Promise<void> {
-  const jsonOut = args.includes("--json")
-  const positional = stripFlags(args)
-  const sessionId = positional[0]
-
-  if (!sessionId) {
-    fail("Usage: reconvo read <session-id> [--from N] [--to M] [--around N] [--radius R] [--role user|assistant] [--json]")
-  }
-
-  const messages = await Q.readMessages(sessionId, {
-    from: flagVal(args, "--from"),
-    to: flagVal(args, "--to"),
-    around: flagVal(args, "--around"),
-    radius: flagVal(args, "--radius"),
-    role: flagStr(args, "--role"),
-  })
-
-  if (jsonOut) {
+async function cmdRead(args: Args): Promise<void> {
+  const { from, to, around, radius, role } = args
+  const messages = await Q.readMessages(args.target, { from, to, around, radius, role })
+  if (args.json) {
     console.log(JSON.stringify(messages, null, 2))
     return
   }
 
   if (messages.length === 0) {
-    fail(`No messages found for session: ${sessionId}`)
+    fail(`No messages found for session: ${args.target}`)
   }
 
   for (const m of messages) {
@@ -223,18 +209,9 @@ async function cmdRead(args: string[]): Promise<void> {
   }
 }
 
-async function cmdSkim(args: string[]): Promise<void> {
-  const jsonOut = args.includes("--json")
-  const positional = stripFlags(args)
-  const sessionId = positional[0]
-
-  if (!sessionId) {
-    fail("Usage: reconvo skim <session-id> [--head N] [--tail N] [--role user|assistant] [--json]")
-  }
-
-  const result = await Q.skimSession(sessionId, flagVal(args, "--head"), flagVal(args, "--tail"), flagStr(args, "--role"))
-
-  if (jsonOut) {
+async function cmdSkim(args: Args): Promise<void> {
+  const result = await Q.skimSession(args.target, args.head, args.tail, args.role)
+  if (args.json) {
     console.log(JSON.stringify(result, null, 2))
     return
   }
@@ -261,11 +238,13 @@ async function cmdSkim(args: string[]): Promise<void> {
   console.log(`${DIM}${result.total} total messages${RESET}`)
 }
 
-async function cmdStats(args: string[]): Promise<void> {
-  const allFlag = args.includes("--all")
-  const scopePaths = await getScope(allFlag)
-
-  const result = await Q.getStats(scopePaths)
+async function cmdStats(args: Args): Promise<void> {
+  const { scopePaths, source, sinceMs, includeArchived } = await filters(args)
+  const result = await Q.getStats(scopePaths, source, sinceMs, includeArchived)
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2))
+    return
+  }
 
   console.log(`${BOLD}Model Usage${RESET}`)
   for (const m of result.models) {
@@ -283,40 +262,9 @@ async function cmdStats(args: string[]): Promise<void> {
   }
 }
 
-async function cmdFiles(args: string[]): Promise<void> {
-  const allFlag = args.includes("--all")
-  const source = parseSource(args)
-  const positional = stripFlags(args)
-  const filePath = positional[0]
-
-  if (!filePath) {
-    fail("Usage: reconvo files <path> [--all] [--source claude|opencode]")
-  }
-
-  const sinceMs = getSince(args)
-  const scopePaths = await getScope(allFlag)
-  const results = await Q.searchByFile(filePath, { source, scopePaths, sinceMs })
-
-  if (results.length === 0) {
-    console.log(`No sessions found touching "${filePath}"`)
-    return
-  }
-
-  for (const s of results) {
-    const age = agoLong(s.lastAt)
-    const dirName = s.directory.split("/").pop() ?? s.directory
-    console.log(`${col(dirName, 18)} ${col(s.title, 40)} ${DIM}${age}  ${s.id.slice(0, 8)}${RESET}`)
-  }
-}
-
-async function cmdPick(args: string[]): Promise<void> {
-  const allFlag = args.includes("--all")
-  const source = parseSource(args)
-  const sinceMs = getSince(args)
-  const scopePaths = await getScope(allFlag)
-
-  const sessions = await Q.listSessions({ source, scopePaths, sinceMs, limit: 200 })
-
+async function cmdPick(args: Args): Promise<void> {
+  const sessions = await Q.listSessions({ ...await filters(args), limit: args.limit ?? 200 })
+  await close()
   if (sessions.length === 0) {
     process.stderr.write("No sessions found.\n")
     process.exitCode = 1
@@ -337,9 +285,9 @@ async function cmdPick(args: string[]): Promise<void> {
   }
 }
 
-async function cmdSkill(args: string[]): Promise<void> {
-  const sub = args[0]
-  const scope: "global" | "project" = args.includes("--global") ? "global" : "project"
+async function cmdSkill(args: Args): Promise<void> {
+  const sub = args.target
+  const scope: "global" | "project" = args.global ? "global" : "project"
 
   const { installSkill, uninstallSkill, isSkillInstalled, getSkillPath } = await import("./skill.ts")
 
@@ -364,39 +312,22 @@ async function cmdSkill(args: string[]): Promise<void> {
   }
 }
 
-async function cmdResume(args: string[]): Promise<void> {
-  const positional = stripFlags(args)
-  const prefix = positional[0]
-
-  if (!prefix) {
-    fail("Usage: reconvo resume <session-id>")
-  }
-
-  const session = await Q.resolveSession(prefix)
-
-  if (!session) {
-    fail(`No unique session found for: ${prefix}`)
-  }
-
-  process.stderr.write(`${DIM}${session.source} → ${session.directory}${RESET}\n`)
-
-  const { spawnSync } = await import("node:child_process")
-
-  if (session.source === "opencode") {
-    spawnSync("opencode", ["--session", session.id], {
-      stdio: "inherit",
-      cwd: session.directory,
-    })
-  } else {
-    spawnSync("claude", ["--resume", session.id], {
-      stdio: "inherit",
-      cwd: session.directory,
-    })
-  }
+async function resume(session: Session): Promise<void> {
+  await close()
+  if (session.archived) fail(`Original transcript unavailable. Read the archived copy with reconvo read ${session.id}`)
+  const { source, id, directory } = session
+  const command = source === "claude-code" ? "claude" : source === "codex" ? "codex" : "opencode"
+  const flag = source === "codex" ? "resume" : source === "opencode" ? "--session" : "--resume"
+  if (!directory || id.startsWith("-")) fail("Missing session directory or invalid session ID")
+  console.error(`${DIM}${source} → ${directory}${RESET}`)
+  const { error, status, signal } = spawnSync(command, [flag, id], { stdio: "inherit", cwd: directory })
+  if (error) fail(`Could not run ${command} in ${directory}: ${error.message}`)
+  if (signal) fail(`${command} exited on ${signal}`)
+  process.exitCode = status ?? 1
 }
 
 function cmdHelp(): void {
-  console.log(`${BOLD}reconvo${RESET} — recall conversation across Claude Code and OpenCode
+  console.log(`${BOLD}reconvo${RESET} — recall conversations across Claude Code, Codex and OpenCode
 
 ${BOLD}Commands:${RESET}
   index              Build/update search index (incremental)
@@ -405,7 +336,7 @@ ${BOLD}Commands:${RESET}
   read <id>          Read messages from a session
   skim <id>          Head + tail preview of a session
   stats              Usage dashboard
-  files <path>       Find sessions that touched a file
+  files <path>       Find sessions matching a file path
   browse             Interactive TUI navigator
   pick               Interactive session picker (outputs JSON to stdout)
   resume <id>        Open a session in its original tool
@@ -413,87 +344,83 @@ ${BOLD}Commands:${RESET}
   help               Show this help
 
 ${BOLD}Index flags:${RESET}
-  --force            Force full re-index
+  --force            Re-index all available files
   --verbose, -v      Show progress
 
-${BOLD}Read/skim flags:${RESET}
+${BOLD}Read flags:${RESET}
   --from N           Start at message position N
-  --to M             End at message position M
+  --to M             Stop before position M
   --around N         Center on position N
   --radius R         Context radius (default: 3)
-  --role <role>      Filter: user, assistant
+  --head N --tail M  First N and last M messages (skim)
+  --role <role>      Filter search, read or skim to user or assistant
 
 ${BOLD}General flags:${RESET}
-  --all              Search all projects (ignore git context)
-  --source <src>     Filter: claude, opencode
+  --all              Include all projects and index-only archives
+  --source <src>     Filter: claude, codex, opencode
+  --limit N          Maximum sessions (sessions, search, files, browse, pick)
   --since <expr>     Time filter: 2h, 3d, 1w, today, yesterday, 2026-03-10
-  --json             JSON output
+  --json             JSON output (index, sessions, search, read, skim, files, stats)
 
 ${BOLD}Context:${RESET}
   Inside a git repo, results are scoped to that project.
-  Use --all to search everything.
-  Index auto-updates on first query if source files changed.
+  Use --all to search everything, including indexed history without source files.
+  The index auto-updates before queries.
 `)
 }
 
-// ── Entry ──────────────────────────────────────────────────────
+async function main() {
+  const args = process.argv.slice(2)
+  if (["help", "--help", "-h"].includes(args[0])) return cmdHelp()
+  const cmd = !args.length || args[0].startsWith("-") ? "browse" : args.shift()!
+  const opts = parse(cmd, args)
+  if (cmd === "skill") return cmdSkill(opts)
+  if (cmd === "index") return index(opts, false)
 
-let exitCode = 0
-
-const args = process.argv.slice(2)
-const cmd = args[0]
-const cmdArgs = args.slice(1)
-
-try {
-  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
-    cmdHelp()
-  } else if (cmd === "index") {
-    await cmdIndex(cmdArgs)
-  } else if (cmd === "skill") {
-    await cmdSkill(cmdArgs)
-  } else {
-    // Auto-index before any query command
-    await ensureIndexed(cmdArgs.includes("--verbose") || cmdArgs.includes("-v"))
-
-    if (!cmd || cmd === "browse") {
-      const allFlag = cmdArgs.includes("--all")
-      const scopePaths = await getScope(allFlag)
+  await index(opts, true)
+  switch (cmd) {
+    case "sessions": return listSessions(opts)
+    case "files": return listSessions(opts, opts.target)
+    case "search": return cmdSearch(opts)
+    case "read": return cmdRead(opts)
+    case "skim": return cmdSkim(opts)
+    case "stats": return cmdStats(opts)
+    case "pick": return cmdPick(opts)
+    case "browse": {
       const { browse } = await import("./browse/tui.ts")
-      await browse(scopePaths)
-    } else if (cmd === "sessions") {
-      await cmdSessions(cmdArgs)
-    } else if (cmd === "search") {
-      await cmdSearch(cmdArgs)
-    } else if (cmd === "read") {
-      await cmdRead(cmdArgs)
-    } else if (cmd === "skim") {
-      await cmdSkim(cmdArgs)
-    } else if (cmd === "stats") {
-      await cmdStats(cmdArgs)
-    } else if (cmd === "files") {
-      await cmdFiles(cmdArgs)
-    } else if (cmd === "pick") {
-      await cmdPick(cmdArgs)
-    } else if (cmd === "resume") {
-      await cmdResume(cmdArgs)
-    } else {
-      fail(`Unknown command: ${cmd}\nRun 'reconvo help' for usage.`)
+      const selected = await browse({ ...await filters(opts), limit: opts.limit ?? 500 })
+      if (selected) return resume(selected)
+      return
+    }
+    case "resume": {
+      const session = await Q.resolveSession(opts.target)
+      if (!session) fail(`No unique session found for: ${opts.target}`)
+      return resume(session)
     }
   }
-} catch (e: any) {
-  exitCode = 1
-  if (e instanceof UsageError) {
-    console.error(e.message)
-  } else {
-    console.error(`reconvo: ${e?.message ?? String(e)}`)
-    if (process.env.DEBUG) console.error(e?.stack)
-  }
 }
 
-// Force exit after stdout drains — skipping DuckDB native addon cleanup
-// avoids Bun segfault during GC of NAPI objects. OS reclaims resources.
-if (process.stdout.writableNeedDrain) {
-  process.stdout.once("drain", () => process.exit(exitCode))
-} else {
-  process.exit(exitCode)
+// A downstream reader such as head can close a pipe before a long transcript drains.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error
+  })
 }
+
+try {
+  try {
+    await main()
+  } finally {
+    await close()
+  }
+} catch (e: any) {
+  process.exitCode = 1
+  console.error(`reconvo: ${e?.message ?? String(e)}`)
+  if (process.env.DEBUG && !(e instanceof UsageError)) console.error(e?.stack)
+}
+
+// Flush piped output before the forced exit used to avoid Bun's NAPI GC crash.
+await Promise.all([process.stdout, process.stderr].map(
+  stream => stream.destroyed ? undefined : new Promise<void>(resolve => stream.write("", () => resolve())),
+))
+process.exit(process.exitCode ?? 0)
