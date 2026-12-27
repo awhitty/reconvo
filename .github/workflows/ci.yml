@@ -14,5 +14,6 @@ jobs:
         with:
           bun-version: latest
       - run: bun install
-      - run: bun test
-      - run: tsc --noEmit
+      - run: bun run build
+      - run: bun run test
+      - run: bun run typecheck

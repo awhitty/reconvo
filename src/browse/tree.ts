@@ -9,6 +9,7 @@
 
 import { homedir } from "node:os"
 import type { Session } from "../types.ts"
+import { close } from "../db/index.ts"
 import { listSessions } from "../db/queries.ts"
 
 export interface ProjectNode {
@@ -48,8 +49,10 @@ function makeSessionNode(s: Session, depth = 0): SessionNode {
 }
 
 /** Load the browse tree from all available sources. */
-export async function loadTree(scopePaths?: string[]): Promise<TreeData> {
-  const allSessions = await listSessions({ scopePaths, limit: 500 })
+export type TreeFilters = Parameters<typeof listSessions>[0]
+
+export async function loadTree(filters: TreeFilters): Promise<TreeData> {
+  const allSessions = await listSessions({ limit: 500, ...filters }).finally(close)
 
   // Group by directory
   const byDir = new Map<string, Session[]>()

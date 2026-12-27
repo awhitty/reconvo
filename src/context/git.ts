@@ -1,52 +1,33 @@
 import { execFile } from "node:child_process"
-import { dirname, resolve } from "node:path"
+import { promisify } from "node:util"
+
+const run = promisify(execFile)
 
 export interface GitContext {
   root: string
-  branch: string | null
-  commonDir: string
-  familyDir: string
   siblings: string[]
 }
 
-function run(cmd: string[]): Promise<string | null> {
-  return new Promise((res) => {
-    execFile(cmd[0], cmd.slice(1), (err, stdout) => {
-      res(err ? null : stdout.trim())
-    })
-  })
-}
-
 export async function detect(cwd: string = process.cwd()): Promise<GitContext | null> {
-  const root = await run(["git", "-C", cwd, "rev-parse", "--show-toplevel"])
-  if (!root) return null
-
-  const branch = await run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"])
-
-  let commonDir = await run(["git", "-C", cwd, "rev-parse", "--git-common-dir"])
-  if (commonDir && !commonDir.startsWith("/")) commonDir = resolve(root, commonDir)
-  if (!commonDir) commonDir = root
-
-  const raw = await run(["git", "-C", cwd, "worktree", "list", "--porcelain"])
-  const siblings = raw
-    ? raw
-        .split("\n")
-        .filter((l) => l.startsWith("worktree "))
-        .map((l) => l.slice("worktree ".length))
-    : [root]
-
-  return {
-    root,
-    branch: branch === "HEAD" ? null : branch,
-    commonDir,
-    familyDir: dirname(siblings[0] ?? root),
-    siblings: siblings.length > 0 ? siblings : [root],
+  let root: string
+  try {
+    const { stdout } = await run("git", ["-C", cwd, "rev-parse", "--show-toplevel"])
+    root = stdout.replace(/\n$/, "")
+  } catch {
+    return null
   }
+
+  // NUL-separated paths survive spaces, non-ASCII names and git's quoting rules.
+  const raw = await run("git", ["-C", cwd, "worktree", "list", "--porcelain", "-z"])
+    .then(({ stdout }) => stdout, () => "")
+  const siblings = raw.split("\0")
+    .filter(line => line.startsWith("worktree "))
+    .map(line => line.slice("worktree ".length))
+
+  return { root, siblings }
 }
 
 export function scope(ctx: GitContext): string[] {
-  if (ctx.siblings.length > 1) {
-    return [...new Set([...ctx.siblings, ctx.familyDir])]
-  }
-  return [ctx.root]
+  // Never include their shared parent. It may contain many unrelated repos.
+  return [...new Set([ctx.root, ...ctx.siblings])]
 }

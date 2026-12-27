@@ -12,7 +12,7 @@
 
 import { ansi, CSI } from "./util/ansi.ts"
 import { ago, truncatePlain } from "./util/fmt.ts"
-import type { Session } from "./types.ts"
+import { sessionTag, type Session } from "./types.ts"
 
 function w(s: string): void {
   process.stderr.write(s)
@@ -69,12 +69,12 @@ function render(state: PickState): void {
     const selected = ri === cursor
     const dir = s.directory.split("/").pop() ?? s.directory
     const ageStr = ago(s.lastAt).padStart(4)
-    const src = s.source === "opencode" ? "oc " : ""
-    const contentWidth = width - 8 - src.length
+    const src = sessionTag(s)
+    const contentWidth = width - 8
 
     const dirMax = Math.min(dir.length, 16)
     const dirStr = truncatePlain(dir, dirMax).padEnd(dirMax)
-    const titleWidth = contentWidth - dirMax - 1
+    const titleWidth = contentWidth - src.length - dirMax - 1
     const title = truncatePlain(s.title, titleWidth)
 
     const line = `${src}${dirStr} ${title}`

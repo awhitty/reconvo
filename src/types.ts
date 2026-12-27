@@ -1,4 +1,4 @@
-export type Source = "claude-code" | "opencode"
+export type Source = "claude-code" | "opencode" | "codex"
 
 export interface Session {
   id: string
@@ -10,6 +10,7 @@ export interface Session {
   startedAt: number
   lastAt: number
   messageCount: number
+  archived?: boolean
 }
 
 export interface Message {
@@ -41,4 +42,10 @@ export interface DailyActivity {
   sessions: number
   userMsgs: number
   assistantTurns: number
+}
+
+/** Compact labels for fixed-width terminal rows. */
+export function sessionTag(session: Session): string {
+  const source = session.source === "opencode" ? "oc " : session.source === "codex" ? "codex " : ""
+  return session.archived ? `${source}[archive] ` : source
 }
